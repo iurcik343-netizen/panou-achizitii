@@ -2284,7 +2284,7 @@
     if(sl.statusLoading && !sl.status) html += '<div style="font-size:12.5px;color:var(--text-soft);margin-bottom:10px">Se verifică starea feedului…</div>';
     else if(sl.statusError) html += '<div class="feedback err" style="margin-bottom:10px">Nu am putut afla starea feedului: ' + escAttr(sl.statusError) + '</div>';
     else if(sl.status){
-      if(!sl.status.sourceConfigured) html += '<div class="feedback err" style="margin-bottom:10px">Pe Worker lipsește secretul <b>ECOM_FEED_URL</b> (adresa feedului Google al site-ului) — vezi README, secțiunea feed.</div>';
+      if(!sl.status.sourceConfigured) html += '<div class="feedback err" style="margin-bottom:10px">Pe Worker lipsește secretul <b>ECOM_FEED_TOKEN</b> (tokenul feedului Google al site-ului) — vezi README, secțiunea feed.</div>';
       if(!sl.status.kv) html += '<div class="feedback warn" style="margin-bottom:10px">Worker-ul nu are legat spațiul KV <b>FEED_KV</b> — feedul se generează la fiecare cerere (merge, dar mai încet).</div>';
       if(st && st.ok) html += '<div class="feedback ok" style="margin-bottom:10px">✓ Ultima generare: ' + escAttr(new Date(st.at).toLocaleString('ro-RO')) + ' · <b class="num">' + st.count + '</b> produse' +
         ((st.skipped && (st.skipped.noLink || st.skipped.noImage || st.skipped.noPrice)) ? (' · sărite: ' + (st.skipped.noLink || 0) + ' fără link, ' + (st.skipped.noImage || 0) + ' fără poză, ' + (st.skipped.noPrice || 0) + ' cu preț 0') : '') + '</div>';

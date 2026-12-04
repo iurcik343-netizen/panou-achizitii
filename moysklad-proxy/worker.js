@@ -652,7 +652,7 @@ function cleanGtin(v) {
 
 // ================= FEED CHATGPT DIN FEEDUL GOOGLE AL SITE-ULUI (ECOM) =================
 // Sursa: feedul Google Merchant (XML) generat de platforma ECOM a site-ului. Adresa lui conține un token,
-// deci stă în secretul ECOM_FEED_URL al Worker-ului, nu în cod. Feedul CSV pregătit se ține în KV
+// deci stă în secretul ECOM_FEED_TOKEN al Worker-ului, nu în cod. Feedul CSV pregătit se ține în KV
 // (binding FEED_KV), regenerat la fiecare 6 ore de Cron Trigger-ul FEED_CRON, ca linkul să răspundă
 // imediat. Fără KV, feedul se generează la fiecare cerere (merge, dar mai încet).
 const FEED_CRON = '0 */6 * * *';
@@ -701,12 +701,23 @@ function parsePrice(raw) {
   return Number.isFinite(n) ? { value: n, currency: m[2] || 'MDL' } : null;
 }
 
+// Adresa feedului = ECOM_FEED_URL (opțional, fără token) sau adresa implicită, plus tokenul din secretul
+// ECOM_FEED_TOKEN. Tokenul stă separat pentru că formularul Cloudflare poate tăia un link lipit la „?"/„&".
+const ECOM_FEED_DEFAULT_URL = SITE_ORIGIN + '/general/feed?lang=ro&feed_system=google';
+function ecomFeedSource(env) {
+  const clean = (v) => String(v || '').trim().replace(/^["'<]+|["'>]+$/g, '').trim();
+  let u;
+  try { u = new URL(clean(env.ECOM_FEED_URL) || ECOM_FEED_DEFAULT_URL); } catch (e) { u = new URL(ECOM_FEED_DEFAULT_URL); }
+  if (!u.searchParams.get('lang')) u.searchParams.set('lang', 'ro');
+  if (!u.searchParams.get('feed_system')) u.searchParams.set('feed_system', 'google');
+  const tok = clean(env.ECOM_FEED_TOKEN);
+  if (tok) u.searchParams.set('token', tok);
+  return u.searchParams.get('token') ? u : null;
+}
+
 async function buildChatGptFeed(env) {
-  // Valoarea lipită în Cloudflare poate avea spații, ghilimele sau rînduri noi la capete — le scoatem.
-  const src = String(env.ECOM_FEED_URL || '').trim().replace(/^["'<]+|["'>]+$/g, '').trim();
-  if (!src) throw new Error('Secretul ECOM_FEED_URL (adresa feedului Google al site-ului) nu e configurat pe Worker.');
-  let srcUrl;
-  try { srcUrl = new URL(src); } catch (e) { throw new Error('Secretul ECOM_FEED_URL nu e un link valid (trebuie să înceapă cu https://).'); }
+  const srcUrl = ecomFeedSource(env);
+  if (!srcUrl) throw new Error('Pe Worker lipsește secretul ECOM_FEED_TOKEN (tokenul feedului Google al site-ului).');
   const res = await fetch(srcUrl.toString(), { headers: { 'User-Agent': 'SublimePanouAchizitii/1.0 (+' + SITE_ORIGIN + ')' }, signal: AbortSignal.timeout(60000) });
   if (!res.ok) {
     // Diagnostic fără a expune tokenul: doar adresa fără parametri, lungimea tokenului și începutul răspunsului.
@@ -807,7 +818,7 @@ async function handleProductFeed(url, env, ctx, corsHeaders) {
   const kv = env.FEED_KV;
   if (url.searchParams.get('status') === '1') {
     const st = kv ? await kv.get(FEED_STATUS_KEY, 'json') : null;
-    return json({ kv: !!kv, sourceConfigured: !!env.ECOM_FEED_URL, status: st }, 200, corsHeaders);
+    return json({ kv: !!kv, sourceConfigured: !!ecomFeedSource(env), status: st }, 200, corsHeaders);
   }
   if (!kv) {
     // Fără KV legat: generăm la fiecare cerere.
