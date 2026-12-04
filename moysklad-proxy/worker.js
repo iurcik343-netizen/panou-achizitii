@@ -35,7 +35,7 @@ async function msFetch(url, options, retriesLeft) {
 }
 
 export default {
-  async fetch(request, env) {
+  async fetch(request, env, ctx) {
     const allowOrigin = env.ALLOWED_ORIGIN || '*';
     const corsHeaders = {
       'Access-Control-Allow-Origin': allowOrigin,
@@ -46,12 +46,18 @@ export default {
       return new Response(null, { headers: corsHeaders });
     }
 
+    const url = new URL(request.url);
+    // Feedul ChatGPT nu folosește MoySklad — răspunde și fără MOYSKLAD_AUTH.
+    if (request.method === 'GET' && url.searchParams.get('feed') === 'chatgpt') {
+      try { return await handleProductFeed(url, env, ctx, corsHeaders); }
+      catch (err) { return json({ error: 'Eroare neașteptată la feed', detail: String(err) }, 500, corsHeaders); }
+    }
+
     const authHeader = env.MOYSKLAD_AUTH;
     if (!authHeader) {
       return json({ error: 'Secretul MOYSKLAD_AUTH nu e configurat pe acest Worker.' }, 500, corsHeaders);
     }
     const baseHeaders = { 'Authorization': authHeader, 'Accept-Encoding': 'gzip' };
-    const url = new URL(request.url);
 
     try {
       if (request.method === 'POST') {
@@ -73,7 +79,6 @@ export default {
       if (url.searchParams.has('movehistory')) return await handleMoveHistory(url, baseHeaders, corsHeaders);
       if (url.searchParams.has('catalog')) return await handleCatalog(baseHeaders, corsHeaders);
       if (url.searchParams.has('siteproducts')) return await handleSiteProducts(corsHeaders);
-      if (url.searchParams.get('feed') === 'chatgpt') return await handleProductFeed(url, baseHeaders, corsHeaders);
       if (url.searchParams.has('history')) return await handleHistory(url.searchParams.get('history'), baseHeaders, corsHeaders);
       if (url.searchParams.has('imgurl')) return await handleImageUrl(url.searchParams.get('imgurl'), baseHeaders, corsHeaders);
       if (url.searchParams.has('ordernum')) return await handleOrderImport(url.searchParams.get('ordernum'), baseHeaders, corsHeaders);
@@ -95,7 +100,12 @@ export default {
   },
 
   // Rulează automat, la ora setată în Cloudflare → Workers → moysklad-proxy → Settings → Triggers → Cron Triggers.
+  // Cron-ul FEED_CRON („0 */6 * * *") regenerează feedul ChatGPT; orice alt cron rulează reconcilierea.
   async scheduled(event, env, ctx) {
+    if (event.cron === FEED_CRON) {
+      ctx.waitUntil(refreshChatGptFeed(env).catch(() => {}));
+      return;
+    }
     ctx.waitUntil((async () => {
       const authHeader = env.MOYSKLAD_AUTH;
       if (!authHeader) return;
@@ -625,16 +635,12 @@ async function handleSetAttrs(body, baseHeaders, corsHeaders) {
 // ================= LINKURI SITE (sublime.md) + FEED DE PRODUSE PENTRU CHATGPT =================
 // Legătura produs MoySklad ↔ pagina lui de pe site se face prin „sku"-ul din datele structurate
 // (schema.org Product) ale paginii, care e chiar CODUL produsului din MoySklad. Linkul (RO) și poza
-// paginii se salvează în două cîmpuri suplimentare ale produsului din MoySklad; feedul pentru ChatGPT
-// se generează apoi doar din MoySklad (preț, stoc, denumire) + aceste două cîmpuri.
+// paginii se salvează în două cîmpuri suplimentare ale produsului din MoySklad. (Feedul pentru ChatGPT
+// nu mai folosește aceste cîmpuri: se ia din feedul Google al site-ului ECOM — vezi mai jos.)
 const SITE_ORIGIN = 'https://sublime.md';
 const SITE_PRODUCT_PREFIX = SITE_ORIGIN + '/ro/produse/';
 const SITE_LINK_ATTR = 'Link site';
 const SITE_IMAGE_ATTR = 'Poza site';
-// Prețul afișat pe site = „Preț Preventiv (reduceri)" (confirmat de proprietar și comparat cu site-ul);
-// dacă nu e completat (0 în MoySklad), „Pret de Vinzare". Identificate prin externalCode, ca în panou.
-const SITE_PRICE_EXTCODE = 'df2c7f04-fd28-4994-896c-1fa16a548e5c';       // Preț Preventiv (reduceri)
-const SITE_PRICE_FALLBACK_EXTCODE = 'cbcf493b-55bc-11d9-848a-00112f43529a'; // Pret de Vinzare
 const SITE_SCAN_MAX_URLS = 40;      // planul gratuit Cloudflare permite 50 de subcereri per apel
 // Site-ul e pe Hostinger, al cărui CDN (hcdn) răspunde 429 la cereri simultane și apoi blochează
 // temporar (403) adresa care le-a trimis — citim STRICT o pagină pe rînd, cu pauză între ele, și ne
@@ -827,110 +833,190 @@ function csvCell(v) {
   const s = v == null ? '' : String(v).replace(/[\r\n\t]+/g, ' ').trim();
   return /[",;]/.test(s) || s !== s.trim() ? '"' + s.replace(/"/g, '""') + '"' : s;
 }
-// GTIN real pentru feed: doar barcode-urile MoySklad de tip EAN-13 / EAN-8 / UPC / GTIN, numai cifre,
-// cu cifra de control corectă. Se exclud codurile EAN-13 cu prefix 20–29 (ex: 2000000064208) — sînt
-// coduri interne de magazin („restricted circulation"), nu identificatori reali de produs.
-const GTIN_BARCODE_TYPES = ['ean13', 'ean8', 'upc', 'gtin'];
+// GTIN real: 8/12/13/14 cifre, cu cifra de control corectă. Se exclud codurile EAN-13 cu prefix 20–29
+// (ex: 2000000064208) — sînt coduri interne de magazin („restricted circulation"), nu identificatori reali
+// de produs; ChatGPT/Google le marchează ca invalide.
 function gtinCheckDigitOk(c) {
   let sum = 0;
   for (let i = c.length - 2, w = 3; i >= 0; i--, w = 4 - w) sum += Number(c[i]) * w;
   return (10 - (sum % 10)) % 10 === Number(c[c.length - 1]);
 }
-function validGtin(barcodes) {
-  for (const b of barcodes || []) {
-    if (!b || typeof b !== 'object') continue;
-    for (const type of GTIN_BARCODE_TYPES) {
-      const c = typeof b[type] === 'string' ? b[type].trim() : '';
-      if (!/^(\d{8}|\d{12}|\d{13}|\d{14})$/.test(c)) continue;
-      if (c.length === 13 && /^2\d/.test(c)) continue;
-      if (gtinCheckDigitOk(c)) return c;
-    }
-  }
-  return '';
+function cleanGtin(v) {
+  const c = String(v == null ? '' : v).trim();
+  if (!/^(\d{8}|\d{12}|\d{13}|\d{14})$/.test(c)) return '';
+  if (c.length === 13 && /^2\d/.test(c)) return '';
+  return gtinCheckDigitOk(c) ? c : '';
 }
 
-// Feed de produse în format Google Merchant (CSV) — acceptat de ChatGPT („Folosește o adresă URL găzduită").
-// Conține doar produsele nearhivate care au „Link site" completat și un preț > 0 (Preventiv, altfel Pret de Vinzare).
-// ?feed=chatgpt&download=1 → descărcare ca fișier (pentru „Încarcă un fișier").
-async function handleProductFeed(url, baseHeaders, corsHeaders) {
-  const limit = 1000;
-  let productRows, stockRows, folderRows;
-  try {
-    [productRows, stockRows, folderRows] = await Promise.all([
-      fetchAllPages(`${API}/entity/product?filter=archived=false`, baseHeaders, limit),
-      msFetch(`${API}/report/stock/all/current?stockType=stock`, { headers: baseHeaders }).then(async r => {
-        if (!r.ok) throw new Error(r.status + ': ' + (await r.text()).slice(0, 300));
-        return r.json();
-      }),
-      fetchAllPages(`${API}/entity/productfolder`, baseHeaders, limit)
-    ]);
-  } catch (err) {
-    return json({ error: 'Eroare la citirea datelor din MoySklad pentru feed', detail: String(err) }, 502, corsHeaders);
-  }
-  const folders = {};
-  for (const f of folderRows) folders[f.id] = f.name;
-  // Brandul din feed trebuie să fie brandul real (ChatGPT respinge valori de umplutură). Grupele tehnice
-  // din MoySklad („Zsample", „Ztestere", „ZZProduse fara gupa") nu sînt branduri; pentru produsele din ele
-  // sau fără grup (ex: „dott. Melt Lip Balm…"), brandul = cel mai lung nume de brand real cu care începe
-  // denumirea produsului. Dacă nu se găsește, produsul nu intră în feed.
-  const isTechFolder = (name) => !name || /^(ZZ|Z[a-z])/.test(name);
-  const brandNames = Object.values(folders).filter(n => !isTechFolder(n)).sort((a, b) => b.length - a.length);
-  const brandFromName = (title) => {
-    const t = String(title || '').toLowerCase();
-    return brandNames.find(b => t.startsWith(b.toLowerCase()) && (t.length === b.length || /[\s,.\-:]/.test(t[b.length]) || /[.\-]$/.test(b))) || '';
-  };
-  const stockById = {};
-  for (const r of stockRows) stockById[r.assortmentId] = (stockById[r.assortmentId] || 0) + (r.stock || 0);
+// ================= FEED CHATGPT DIN FEEDUL GOOGLE AL SITE-ULUI (ECOM) =================
+// Sursa: feedul Google Merchant (XML) generat de platforma ECOM a site-ului. Adresa lui conține un token,
+// deci stă în secretul ECOM_FEED_URL al Worker-ului, nu în cod. Feedul CSV pregătit se ține în KV
+// (binding FEED_KV), regenerat la fiecare 6 ore de Cron Trigger-ul FEED_CRON, ca linkul să răspundă
+// imediat. Fără KV, feedul se generează la fiecare cerere (merge, dar mai încet).
+const FEED_CRON = '0 */6 * * *';
+const FEED_KV_KEY = 'chatgpt_feed_csv';
+const FEED_STATUS_KEY = 'chatgpt_feed_status';
+const FEED_STALE_MS = 12 * 3600 * 1000;      // dacă cron-ul n-a mers 12 ore, regenerăm în fundal la prima cerere
+const FEED_MIN_REFRESH_MS = 5 * 60 * 1000;   // ?refresh=1 cel mult o dată la 5 minute (limita de scrieri KV)
+const FEED_MIN_KEEP_RATIO = 0.5;             // nu înlocuim feedul bun cu unul care are sub jumătate din produse
+const FEED_HEADER = ['item_id', 'title', 'description', 'url', 'image_url', 'additional_image_urls', 'brand', 'gtin', 'identifier_exists', 'price', 'availability', 'condition', 'product_category', 'seller_name', 'seller_url', 'store_country', 'target_countries'];
+const AVAILABILITY_MAP = { 'in stock': 'in_stock', 'out of stock': 'out_of_stock', 'preorder': 'pre_order', 'pre order': 'pre_order', 'backorder': 'backorder' };
 
-  const header = ['id', 'title', 'description', 'link', 'image_link', 'availability', 'price', 'brand', 'gtin', 'identifier_exists', 'condition', 'target_countries', 'seller_name', 'seller_url', 'store_country'];
-  const lines = [header.join(',')];
-  let skippedNoPrice = 0, skippedNoImage = 0, skippedNoBrand = 0;
-  for (const p of productRows) {
-    const link = siteAttrValue(p, SITE_LINK_ATTR);
-    if (!link) continue;
-    const image = siteAttrValue(p, SITE_IMAGE_ATTR);
-    if (!image) { skippedNoImage++; continue; }
-    const priceOf = (ext) => {
-      const sp = (p.salePrices || []).find(s => s.priceType && s.priceType.externalCode === ext);
-      return sp && typeof sp.value === 'number' ? sp.value / 100 : 0;
-    };
-    const price = priceOf(SITE_PRICE_EXTCODE) || priceOf(SITE_PRICE_FALLBACK_EXTCODE);
-    if (!(price > 0)) { skippedNoPrice++; continue; }
-    const brandId = p.productFolder && p.productFolder.meta ? extractId(p.productFolder.meta.href) : null;
-    const folderName = brandId ? folders[brandId] : '';
-    const brand = isTechFolder(folderName) ? brandFromName(p.name) : folderName;
-    if (!brand) { skippedNoBrand++; continue; }
-    const gtin = validGtin(p.barcodes);
+function decodeXmlText(s) {
+  if (s == null) return '';
+  let t = String(s);
+  const cdata = /^\s*<!\[CDATA\[([\s\S]*?)\]\]>\s*$/.exec(t);
+  if (cdata) return cdata[1];
+  return t.replace(/&(#x[0-9a-f]+|#\d+|amp|lt|gt|quot|apos|nbsp);/gi, (m, e) => {
+    const k = e.toLowerCase();
+    if (k === 'amp') return '&';
+    if (k === 'lt') return '<';
+    if (k === 'gt') return '>';
+    if (k === 'quot') return '"';
+    if (k === 'apos') return "'";
+    if (k === 'nbsp') return ' ';
+    const code = k[1] === 'x' ? parseInt(k.slice(2), 16) : parseInt(k.slice(1), 10);
+    return Number.isFinite(code) ? String.fromCodePoint(code) : m;
+  });
+}
+function plainText(html, max) {
+  // Descrierea poate conține HTML (decodat din entități): scoatem etichetele și entitățile rămase.
+  let t = decodeXmlText(html).replace(/<\s*(br|\/p|\/li|\/div|\/h\d)\b[^>]*>/gi, ' ').replace(/<[^>]*>/g, ' ');
+  t = decodeXmlText(t).replace(/\s+/g, ' ').trim();
+  return max && t.length > max ? t.slice(0, max - 1).replace(/\s+\S*$/, '') + '…' : t;
+}
+function xmlTags(item, tag) {
+  const re = new RegExp('<' + tag + '(?:\\s[^>]*)?>([\\s\\S]*?)</' + tag + '>', 'g');
+  const out = [];
+  let m;
+  while ((m = re.exec(item))) out.push(decodeXmlText(m[1]).trim());
+  return out;
+}
+function parsePrice(raw) {
+  const m = /([\d]+(?:[.,]\d+)?)\s*([A-Z]{3})?/.exec(String(raw || ''));
+  if (!m) return null;
+  const n = Number(m[1].replace(',', '.'));
+  return Number.isFinite(n) ? { value: n, currency: m[2] || 'MDL' } : null;
+}
+
+async function buildChatGptFeed(env) {
+  const src = env.ECOM_FEED_URL;
+  if (!src) throw new Error('Secretul ECOM_FEED_URL (adresa feedului Google al site-ului) nu e configurat pe Worker.');
+  const res = await fetch(src, { headers: { 'User-Agent': 'SublimePanouAchizitii/1.0 (+' + SITE_ORIGIN + ')' }, signal: AbortSignal.timeout(60000) });
+  if (!res.ok) throw new Error('Feedul Google al site-ului a răspuns HTTP ' + res.status + '.');
+  const xml = await res.text();
+  const items = xml.match(/<item[\s>][\s\S]*?<\/item>/g) || [];
+  if (!items.length) throw new Error('Feedul Google al site-ului nu conține niciun produs (<item>) — format schimbat sau răspuns de eroare.');
+  const lines = [FEED_HEADER.join(',')];
+  const skipped = { noLink: 0, noImage: 0, noPrice: 0 };
+  for (const it of items) {
+    const one = (tag) => xmlTags(it, tag)[0] || '';
+    const link = one('g:link');
+    if (!link) { skipped.noLink++; continue; }
+    const image = one('g:image_link');
+    if (!image) { skipped.noImage++; continue; }
+    const price = parsePrice(one('g:price'));
+    if (!price || !(price.value > 0)) { skipped.noPrice++; continue; }
+    const gtin = cleanGtin(one('g:gtin'));
+    const avRaw = one('g:availability').toLowerCase().replace(/_/g, ' ');
     lines.push([
-      p.code || p.id,
-      p.name,
-      (p.description && p.description.trim()) || p.name,
+      one('g:id'),
+      plainText(one('g:title')),
+      plainText(one('g:description'), 5000),
       link,
       image,
-      (stockById[p.id] || 0) > 0 ? 'in_stock' : 'out_of_stock',
-      price.toFixed(2) + ' MDL',
-      brand,
+      xmlTags(it, 'g:additional_image_link').filter(Boolean).join(','),
+      one('g:brand'),
       gtin,
       gtin ? 'true' : 'false',
+      price.value.toFixed(2) + ' ' + price.currency,
+      AVAILABILITY_MAP[avRaw] || 'out_of_stock',
       'new',
-      'MD',
+      plainText(one('g:product_type')),
       'Sublime',
       SITE_ORIGIN,
+      'MD',
       'MD'
     ].map(csvCell).join(','));
   }
+  return { csv: lines.join('\n') + '\n', count: lines.length - 1, sourceItems: items.length, skipped, generatedAt: new Date().toISOString() };
+}
+
+// Generează feedul și îl salvează în KV. Nu înlocuiește un feed bun cu unul gol/trunchiat (ex: site în
+// mentenanță) — păstrează ultimul feed bun și notează eroarea în statusul din KV.
+async function refreshChatGptFeed(env) {
+  const kv = env.FEED_KV;
+  let feed;
+  try {
+    feed = await buildChatGptFeed(env);
+    if (kv) {
+      const prev = await kv.getWithMetadata(FEED_KV_KEY);
+      const prevCount = prev && prev.metadata && prev.metadata.count;
+      if (prevCount && feed.count < prevCount * FEED_MIN_KEEP_RATIO) {
+        throw new Error('Feedul nou are doar ' + feed.count + ' produse față de ' + prevCount + ' — păstrez feedul anterior.');
+      }
+      const meta = { generatedAt: feed.generatedAt, count: feed.count, sourceItems: feed.sourceItems, skipped: feed.skipped };
+      await kv.put(FEED_KV_KEY, feed.csv, { metadata: meta });
+      await kv.put(FEED_STATUS_KEY, JSON.stringify({ ok: true, at: feed.generatedAt, count: feed.count, skipped: feed.skipped }));
+    }
+    return feed;
+  } catch (err) {
+    if (kv) await kv.put(FEED_STATUS_KEY, JSON.stringify({ ok: false, at: new Date().toISOString(), error: String(err && err.message || err) })).catch(() => {});
+    throw err;
+  }
+}
+
+function feedResponse(csv, meta, url, corsHeaders, extra) {
+  const skipped = (meta && meta.skipped) || {};
   const headers = {
     ...corsHeaders,
     'Content-Type': 'text/csv; charset=utf-8',
-    'Cache-Control': 'no-store',
-    'X-Feed-Products': String(lines.length - 1),
-    'X-Feed-Skipped-No-Price': String(skippedNoPrice),
-    'X-Feed-Skipped-No-Image': String(skippedNoImage),
-    'X-Feed-Skipped-No-Brand': String(skippedNoBrand),
-    'Access-Control-Expose-Headers': 'X-Feed-Products, X-Feed-Skipped-No-Price, X-Feed-Skipped-No-Image, X-Feed-Skipped-No-Brand'
+    'Cache-Control': 'public, max-age=300',
+    'X-Feed-Products': String((meta && meta.count) || 0),
+    'X-Feed-Generated-At': (meta && meta.generatedAt) || '',
+    'X-Feed-Skipped-No-Link': String(skipped.noLink || 0),
+    'X-Feed-Skipped-No-Image': String(skipped.noImage || 0),
+    'X-Feed-Skipped-No-Price': String(skipped.noPrice || 0),
+    'Access-Control-Expose-Headers': 'X-Feed-Products, X-Feed-Generated-At, X-Feed-Skipped-No-Link, X-Feed-Skipped-No-Image, X-Feed-Skipped-No-Price, X-Feed-Cache',
+    ...(extra || {})
   };
   if (url.searchParams.get('download') === '1') headers['Content-Disposition'] = 'attachment; filename="sublime-produse-chatgpt.csv"';
-  return new Response(lines.join('\n') + '\n', { status: 200, headers });
+  return new Response(csv, { status: 200, headers });
+}
+
+// ?feed=chatgpt → CSV din KV (răspuns imediat); &download=1 → ca fișier; &refresh=1 → regenerare acum
+// (cel mult o dată la 5 minute); &status=1 → JSON cu data și rezultatul ultimei generări.
+async function handleProductFeed(url, env, ctx, corsHeaders) {
+  const kv = env.FEED_KV;
+  if (url.searchParams.get('status') === '1') {
+    const st = kv ? await kv.get(FEED_STATUS_KEY, 'json') : null;
+    return json({ kv: !!kv, sourceConfigured: !!env.ECOM_FEED_URL, status: st }, 200, corsHeaders);
+  }
+  if (!kv) {
+    // Fără KV legat: generăm la fiecare cerere.
+    try {
+      const feed = await buildChatGptFeed(env);
+      return feedResponse(feed.csv, feed, url, corsHeaders, { 'X-Feed-Cache': 'none' });
+    } catch (err) {
+      return json({ error: 'Nu am putut genera feedul ChatGPT', detail: String(err && err.message || err) }, 502, corsHeaders);
+    }
+  }
+  const cached = await kv.getWithMetadata(FEED_KV_KEY);
+  const meta = cached && cached.metadata;
+  const age = meta && meta.generatedAt ? Date.now() - Date.parse(meta.generatedAt) : Infinity;
+  const wantRefresh = url.searchParams.get('refresh') === '1' && age > FEED_MIN_REFRESH_MS;
+  if (cached && cached.value && !wantRefresh) {
+    if (age > FEED_STALE_MS && ctx) ctx.waitUntil(refreshChatGptFeed(env).catch(() => {}));
+    return feedResponse(cached.value, meta, url, corsHeaders, { 'X-Feed-Cache': age > FEED_STALE_MS ? 'stale' : 'hit' });
+  }
+  try {
+    const feed = await refreshChatGptFeed(env);
+    return feedResponse(feed.csv, feed, url, corsHeaders, { 'X-Feed-Cache': 'refreshed' });
+  } catch (err) {
+    // Dacă regenerarea eșuează dar avem un feed vechi, îl servim pe acela (mai bine vechi decît nimic).
+    if (cached && cached.value) return feedResponse(cached.value, meta, url, corsHeaders, { 'X-Feed-Cache': 'stale-error' });
+    return json({ error: 'Nu am putut genera feedul ChatGPT', detail: String(err && err.message || err) }, 502, corsHeaders);
+  }
 }
 
 // ================= SCRIERE: BRANDURI (grupuri de produse) =================
