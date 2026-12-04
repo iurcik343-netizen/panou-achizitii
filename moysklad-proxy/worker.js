@@ -702,10 +702,20 @@ function parsePrice(raw) {
 }
 
 async function buildChatGptFeed(env) {
-  const src = env.ECOM_FEED_URL;
+  // Valoarea lipită în Cloudflare poate avea spații, ghilimele sau rînduri noi la capete — le scoatem.
+  const src = String(env.ECOM_FEED_URL || '').trim().replace(/^["'<]+|["'>]+$/g, '').trim();
   if (!src) throw new Error('Secretul ECOM_FEED_URL (adresa feedului Google al site-ului) nu e configurat pe Worker.');
-  const res = await fetch(src, { headers: { 'User-Agent': 'SublimePanouAchizitii/1.0 (+' + SITE_ORIGIN + ')' }, signal: AbortSignal.timeout(60000) });
-  if (!res.ok) throw new Error('Feedul Google al site-ului a răspuns HTTP ' + res.status + '.');
+  let srcUrl;
+  try { srcUrl = new URL(src); } catch (e) { throw new Error('Secretul ECOM_FEED_URL nu e un link valid (trebuie să înceapă cu https://).'); }
+  const res = await fetch(srcUrl.toString(), { headers: { 'User-Agent': 'SublimePanouAchizitii/1.0 (+' + SITE_ORIGIN + ')' }, signal: AbortSignal.timeout(60000) });
+  if (!res.ok) {
+    // Diagnostic fără a expune tokenul: doar adresa fără parametri, lungimea tokenului și începutul răspunsului.
+    const tok = srcUrl.searchParams.get('token') || '';
+    const body = (await res.text().catch(() => '')).replace(/\s+/g, ' ').slice(0, 160);
+    throw new Error('Feedul Google al site-ului a răspuns HTTP ' + res.status + '. Adresa: ' + srcUrl.origin + srcUrl.pathname +
+      ', token ' + (tok ? tok.length + ' caractere' : 'LIPSĂ') + ', server: ' + (res.headers.get('server') || res.headers.get('via') || '?') +
+      (body ? ', răspuns: ' + body : '') + '.');
+  }
   const xml = await res.text();
   const items = xml.match(/<item[\s>][\s\S]*?<\/item>/g) || [];
   if (!items.length) throw new Error('Feedul Google al site-ului nu conține niciun produs (<item>) — format schimbat sau răspuns de eroare.');
